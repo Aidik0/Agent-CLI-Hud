@@ -41,6 +41,10 @@ public sealed class Config
     public string DefaultColor { get; set; } = "#FFFFFF";
     public string PreviewBgColor { get; set; } = "";         // "" = checkerboard, or #RRGGBB
     public List<string> PreviewHiddenAgents { get; set; } = new();
+    public bool SoundMuted { get; set; } = false;
+    public string SoundDone { get; set; } = "";              // "" = default embedded notification_done.mp3
+    public string SoundStop { get; set; } = "";              // "" = default embedded notification_stop.mp3
+    public string SoundError { get; set; } = "";             // "" = default embedded notification_error.mp3
 
     // ---- persistence ----
     [JsonIgnore] public static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Agent-CLI-Hud");
@@ -64,6 +68,9 @@ public sealed class Config
         c.TimeOffsetHours = Math.Clamp(c.TimeOffsetHours, -24, 24);
         if (c.Position is not ("left" or "center" or "tray_left")) c.Position = "left";
         c.PreviewHiddenAgents ??= new();
+        c.SoundDone ??= "";
+        c.SoundStop ??= "";
+        c.SoundError ??= "";
         return c;
     }
     public string Lang => Language == "auto" ? (System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? "zh" : "en") : Language;

@@ -38,4 +38,6 @@ Desktop.ini
 # Local agent/research scratch
 .orch/
 .claude/
+.claude.local.md
 .gemini/
+AgentHudProject/

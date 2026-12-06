@@ -114,30 +114,44 @@ public sealed class GrokDetector : ExtraDetectorBase
         return res;
     }
 
+    readonly Dictionary<string, (long len, DateTime mtime, string sid, AgentState st)> _cache = new();
+
     (string sid, AgentState st) ParseUpdates(FileInfo fi)
     {
-        string sid = fi.Directory?.Name ?? fi.Name;
-        var st = CachedFileState(fi.FullName, f =>
+        string fallbackSid = fi.Directory?.Name ?? fi.Name;
+        if (!fi.Exists) return (fallbackSid, AgentState.Free);
+        if (_cache.TryGetValue(fi.FullName, out var c) && c.len == fi.Length && c.mtime == fi.LastWriteTimeUtc
+            && !(c.st == AgentState.Working && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds > 120))
+            return (c.sid, c.st);
+        string sid = fallbackSid;
+        var st = AgentState.Free;
+        var lines = TailLines(fi.FullName, 65536);
+        for (int i = lines.Count - 1; i >= 0; i--)
         {
-            var lines = TailLines(f.FullName, 65536);
-            for (int i = lines.Count - 1; i >= 0; i--)
+            var j = Parse(lines[i]); if (j == null) continue;
+            var m = (string)j["method"];
+            if (m != "session/update" && m != "_x.ai/session/update") continue;
+            var p = j["params"];
+            var id = (string)p?["sessionId"];
+            if (!string.IsNullOrEmpty(id)) sid = id;
+            var kind = (string)p?["update"]?["sessionUpdate"];
+            if (kind == "turn_completed")
             {
-                var j = Parse(lines[i]); if (j == null) continue;
-                var m = (string)j["method"];
-                if (m != "session/update" && m != "_x.ai/session/update") continue;
-                var p = j["params"];
-                var id = (string)p?["sessionId"];
-                if (!string.IsNullOrEmpty(id)) sid = id;
-                var kind = (string)p?["update"]?["sessionUpdate"];
-                if (kind == "turn_completed")
-                {
-                    var sr = (string)p?["update"]?["stop_reason"];
-                    return sr == "error" ? AgentState.Error : AgentState.Free;
-                }
-                if (kind == "user_message_chunk") return AgentState.Working;
+                var sr = (string)p?["update"]?["stop_reason"];
+                st = sr == "error" ? AgentState.Error : AgentState.Free;
+                break;
             }
-            return AgentState.Free;
-        }, (f, s) => s == AgentState.Working && (DateTime.UtcNow - f.LastWriteTimeUtc).TotalSeconds > 120);
+            if (kind != null && (kind.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                || kind.Contains("approval", StringComparison.OrdinalIgnoreCase)
+                || kind.Contains("ask_user", StringComparison.OrdinalIgnoreCase)
+                || kind.Contains("elicitation", StringComparison.OrdinalIgnoreCase)))
+            {
+                st = AgentState.Waiting;
+                break;
+            }
+            if (kind == "user_message_chunk") { st = AgentState.Working; break; }
+        }
+        _cache[fi.FullName] = (fi.Length, fi.LastWriteTimeUtc, sid, st);
         return (sid, st);
     }
 }
@@ -173,18 +187,21 @@ public sealed class KimiDetector : ExtraDetectorBase
             }
         }
 
-        // 2) Recent wire.jsonl transcripts
+        // 2) Recent wire.jsonl transcripts (prefer wire.jsonl, newest first per session)
         bool procAlive = AnyProcess("kimi");
-        foreach (var root in new[] { Path.Combine(kimiHome, "sessions"), Path.Combine(Home, ".kimi", "sessions") })
+        var logSeen = new HashSet<string>(StringComparer.Ordinal);
+        var logFiles = new[] { Path.Combine(kimiHome, "sessions"), Path.Combine(Home, ".kimi", "sessions") }
+            .SelectMany(root => RecentFiles(root, "*.jsonl", procAlive ? 3600 : 180, 10))
+            .OrderByDescending(f => f.Name.Equals("wire.jsonl", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(f => f.LastWriteTimeUtc);
+        foreach (var fi in logFiles)
         {
-            foreach (var fi in RecentFiles(root, "*.jsonl", procAlive ? 3600 : 180, 10))
-            {
-                var sid = ExtractSessionId(fi);
-                var st = ParseKimiJsonl(fi);
-                lockPids.TryGetValue(sid, out int pid);
-                if (pid == 0 && !procAlive && st == AgentState.Free && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds > 120) continue;
-                byId[sid] = new Session { Agent = "kimi", Id = sid, Pid = pid, State = st };
-            }
+            var sid = ExtractSessionId(fi);
+            if (!logSeen.Add(sid)) continue;
+            var st = ParseKimiJsonl(fi);
+            lockPids.TryGetValue(sid, out int pid);
+            if (pid == 0 && !procAlive && st == AgentState.Free && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds > 120) continue;
+            byId[sid] = new Session { Agent = "kimi", Id = sid, Pid = pid, State = st };
         }
 
         // 3) Real-time hook overrides (UserPromptSubmit / Stop)
@@ -225,14 +242,23 @@ public sealed class KimiDetector : ExtraDetectorBase
                 if (kind == "interaction.resolved") return AgentState.Working;
                 if (kind == "turn.ended") return j["error"] != null ? AgentState.Error : AgentState.Free;
                 if (kind == "turn.prompt") return AgentState.Working;
+                if (kind is "step.retry" or "StepRetry") return AgentState.Working;
+                if (kind is "step.interrupted" or "StepInterrupted")
+                    return IsCancelledReason(j) ? AgentState.Free : AgentState.Error;
                 if (kind == "context.append_loop_event")
                 {
-                    var et = (string)j["event"]?["type"];
-                    if (et == "step.begin") return AgentState.Working;
+                    var ev = j["event"];
+                    var et = (string)ev?["type"];
+                    if (et is "step.begin" or "step.retry" or "StepRetry") return AgentState.Working;
+                    if (et is "step.interrupted" or "StepInterrupted")
+                        return IsCancelledReason(ev) ? AgentState.Free : AgentState.Error;
                 }
             }
             return AgentState.Free;
         }, (f, s) => s == AgentState.Working && (DateTime.UtcNow - f.LastWriteTimeUtc).TotalSeconds > 120);
+
+    static bool IsCancelledReason(JsonNode node) =>
+        ((string)(node?["reason"] ?? node?["payload"]?["reason"]) ?? "").ToLowerInvariant() is "cancelled" or "canceled";
 }
 
 // =================== Pi & Oh My Pi ===================
@@ -286,7 +312,14 @@ public sealed class PiFamilyDetector : ExtraDetectorBase
                 {
                     var sr = (string)msg?["stopReason"];
                     if (sr == "error" || sr == "aborted") return AgentState.Error;
-                    if (sr == "toolUse") return AgentState.Working;
+                    if (sr == "toolUse")
+                    {
+                        if (msg?["content"] is JsonArray blocks)
+                            foreach (var b in blocks)
+                                if (b is JsonObject obj && (string)obj["type"] == "toolCall" && ((string)obj["name"] ?? "").ToLowerInvariant() is "ask" or "ask_user" or "ask_question" or "question" or "request_user_input" or "confirm")
+                                    return AgentState.Waiting;
+                        return AgentState.Working;
+                    }
                     return AgentState.Free;
                 }
             }
@@ -327,27 +360,38 @@ public sealed class CopilotDetector : ExtraDetectorBase
         return byId.Values.ToList();
     }
 
+    readonly Dictionary<string, (long len, DateTime mtime, AgentState st, bool ended)> _cache = new();
+
     (AgentState st, bool ended) ParseEvents(FileInfo fi)
     {
+        if (!fi.Exists) return (AgentState.Free, false);
+        if (_cache.TryGetValue(fi.FullName, out var c) && c.len == fi.Length && c.mtime == fi.LastWriteTimeUtc
+            && !(c.st == AgentState.Working && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds > 120))
+            return (c.st, c.ended);
+        AgentState st = AgentState.Free;
         bool ended = false;
-        var st = CachedFileState(fi.FullName, f =>
+        var lines = TailLines(fi.FullName, 65536);
+        for (int i = lines.Count - 1; i >= 0; i--)
         {
-            var lines = TailLines(f.FullName, 65536);
-            for (int i = lines.Count - 1; i >= 0; i--)
+            var j = Parse(lines[i]); if (j == null) continue;
+            var kind = (string)j["type"];
+            if (kind == "session.shutdown") { ended = true; st = AgentState.Free; break; }
+            if (kind == "session.error") { st = AgentState.Error; break; }
+            if (kind == "abort") { st = AgentState.Free; break; }
+            if (kind == "hook.start" && (string)j["data"]?["hookType"] == "agentStop")
             {
-                var j = Parse(lines[i]); if (j == null) continue;
-                var kind = (string)j["type"];
-                if (kind == "session.shutdown") { ended = true; return AgentState.Free; }
-                if (kind == "abort") return AgentState.Free;
-                if (kind == "hook.start" && (string)j["data"]?["hookType"] == "agentStop")
-                {
-                    var sr = (string)j["data"]?["input"]?["stopReason"];
-                    return sr == "error" ? AgentState.Error : AgentState.Free;
-                }
-                if (kind == "user.message" || kind == "assistant.turn_start") return AgentState.Working;
+                var sr = (string)j["data"]?["input"]?["stopReason"];
+                st = sr == "error" ? AgentState.Error : AgentState.Free;
+                break;
             }
-            return AgentState.Free;
-        }, (f, s) => s == AgentState.Working && (DateTime.UtcNow - f.LastWriteTimeUtc).TotalSeconds > 120);
+            if (kind is "permission.requested" or "elicitation.requested" || (kind == "hook.start" && (string)j["data"]?["hookType"] == "permissionRequest"))
+            {
+                st = AgentState.Waiting;
+                break;
+            }
+            if (kind == "user.message" || kind == "assistant.turn_start") { st = AgentState.Working; break; }
+        }
+        _cache[fi.FullName] = (fi.Length, fi.LastWriteTimeUtc, st, ended);
         return (st, ended);
     }
 }

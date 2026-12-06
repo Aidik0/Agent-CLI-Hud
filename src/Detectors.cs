@@ -47,14 +47,17 @@ public abstract class TrackedDetector : IDetector
         }
     }
 
-    protected static bool Alive(int pid, params string[] names)
+    protected static bool Alive(int pid, params string[] names) => Alive(pid, (DateTime?)null, names);
+
+    protected static bool Alive(int pid, DateTime? expectedStartUtc, params string[] names)
     {
         try
         {
             using var p = Process.GetProcessById(pid);
             if (p.HasExited) return false;
-            if (names.Length == 0) return true;
-            return names.Any(n => p.ProcessName.StartsWith(n, StringComparison.OrdinalIgnoreCase));
+            if (names.Length > 0 && !names.Any(n => p.ProcessName.StartsWith(n, StringComparison.OrdinalIgnoreCase))) return false;
+            if (expectedStartUtc.HasValue && Math.Abs((p.StartTime.ToUniversalTime() - expectedStartUtc.Value).TotalSeconds) > 5) return false;
+            return true;
         }
         catch { return false; }
     }
@@ -133,7 +136,7 @@ public sealed class ClaudeDetector : TrackedDetector
             if (!int.TryParse(Path.GetFileNameWithoutExtension(f), out int pid)) continue;
             JsonNode j; try { j = JsonNode.Parse(ReadTextShared(f)); } catch { continue; }
             if (j == null) continue;
-            if (!Alive(pid, "claude", "node", "bun")) continue;
+            if (!Alive(pid, ParseProcStart(j["procStart"]), "claude", "node", "bun")) continue;
             string sid = (string)j["sessionId"] ?? pid.ToString();
             string cwd = (string)j["cwd"] ?? "";
             string status = (string)j["status"] ?? "busy";
@@ -145,10 +148,14 @@ public sealed class ClaudeDetector : TrackedDetector
             DateTime tMtime = tp != null && File.Exists(tp) ? File.GetLastWriteTimeUtc(tp) : DateTime.MinValue;
 
             // hook-written state (real-time push), valid unless transcript moved on
-            if (ReadHookState("claude", sid, out var hst, out var hts) && tMtime <= hts.AddSeconds(2))
-                st = hst;
-            // API error = last conversational record in the transcript is a synthetic error message
-            if (tp != null && st != AgentState.Error && LastRecordIsApiError(tp)) st = AgentState.Error;
+            bool hasHook = ReadHookState("claude", sid, out var hst, out var hts) && tMtime <= hts.AddSeconds(2);
+            if (hasHook) st = hst;
+            if (tp != null)
+            {
+                var tst = TranscriptState(tp);
+                if (tst == AgentState.Error && st != AgentState.Error) st = AgentState.Error;
+                else if (tst == AgentState.Waiting && !hasHook) st = AgentState.Waiting;
+            }
             res.Add(new Session { Agent = "claude", Id = sid, Pid = pid, State = st });
         }
         return res;
@@ -165,7 +172,24 @@ public sealed class ClaudeDetector : TrackedDetector
         return null;
     }
 
-    bool LastRecordIsApiError(string path) =>
+    static DateTime? ParseProcStart(JsonNode node)
+    {
+        try
+        {
+            if (node is not JsonValue v) return null;
+            if (v.TryGetValue<long>(out var ms)) return DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime;
+            if (v.TryGetValue<double>(out var d)) return DateTimeOffset.FromUnixTimeMilliseconds((long)d).UtcDateTime;
+            if (v.TryGetValue<string>(out var s))
+            {
+                if (long.TryParse(s, out var ms2)) return DateTimeOffset.FromUnixTimeMilliseconds(ms2).UtcDateTime;
+                if (DateTimeOffset.TryParse(s, out var dto)) return dto.UtcDateTime;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    AgentState TranscriptState(string path) =>
         CachedFileState(path, fi =>
         {
             var lines = TailLines(fi.FullName, 65536);
@@ -174,10 +198,19 @@ public sealed class ClaudeDetector : TrackedDetector
                 var j = Parse(lines[i]); if (j == null) continue;
                 var type = (string)j["type"];
                 if (type != "assistant" && type != "user") continue;
-                return type == "assistant" && (bool?)j["isApiErrorMessage"] == true ? AgentState.Error : AgentState.Free;
+                if (type == "assistant")
+                {
+                    if ((bool?)j["isApiErrorMessage"] == true) return AgentState.Error;
+                    var msg = j["message"];
+                    if ((string)(msg?["stop_reason"] ?? j["stop_reason"]) == "tool_use" && msg?["content"] is JsonArray content)
+                        foreach (var b in content)
+                            if (b is JsonObject obj && (string)obj["type"] == "tool_use" && (string)obj["name"] == "AskUserQuestion")
+                                return AgentState.Waiting;
+                }
+                return AgentState.Free;
             }
             return AgentState.Free;
-        }) == AgentState.Error;
+        });
 }
 
 public static class AgentHooks
@@ -196,6 +229,15 @@ public static class AgentHooks
             var h = JsonNode.Parse(input);
             var sid = (string)h?["session_id"] ?? (string)h?["sessionId"];
             if (string.IsNullOrEmpty(sid)) return;
+            if (agent == "claude")
+            {
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TRAE_PROJECT_DIR"))
+                    || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DEVIN_PROJECT_DIR")))
+                    return;
+                var tp = (string)h?["transcript_path"];
+                if (!string.IsNullOrEmpty(tp) && !tp.Contains(".claude", StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
             var safeSid = Regex.Replace(sid, "[^A-Za-z0-9_.-]", "_");
             var dir = Path.Combine(Config.Dir, "state");
             var f = Path.Combine(dir, $"{agent}-{safeSid}.json");
@@ -204,7 +246,7 @@ public static class AgentHooks
                 if (File.Exists(f)) File.Delete(f);
                 return;
             }
-            if (agent == "claude" && state == "waiting")
+            if (agent == "claude" && state == "waiting" && (string)h["hook_event_name"] != "Elicitation")
             {
                 var nt = (string)h["notification_type"] ?? "";
                 if (!WaitingTypes.Contains(nt)) return;
@@ -231,7 +273,8 @@ public static class AgentHooks
     {
         (Path.Combine(Home, ".claude", "settings.json"), "claude", new[] {
             ("SessionStart", "free", false), ("UserPromptSubmit", "working", false), ("PreToolUse", "working", true),
-            ("Notification", "waiting", false), ("Stop", "free", false), ("StopFailure", "error", false), ("SessionEnd", "ended", false)
+            ("Notification", "waiting", false), ("Elicitation", "waiting", false), ("ElicitationResult", "working", false),
+            ("Stop", "free", false), ("StopFailure", "error", false), ("SessionEnd", "ended", false)
         }),
         (Path.Combine(Home, ".codex", "hooks.json"), "codex", new[] {
             ("SessionStart", "free", false), ("UserPromptSubmit", "working", false), ("PreToolUse", "working", true),
@@ -358,12 +401,39 @@ public sealed class CodexDetector : TrackedDetector
         CachedFileState(fi.FullName, f =>
         {
             var lines = TailLines(f.FullName, 65536);
+            var closedCalls = new HashSet<string>(StringComparer.Ordinal);
+            bool sawAnyCallOutput = false;
             for (int i = lines.Count - 1; i >= 0; i--)
             {
                 var j = Parse(lines[i]); if (j == null) continue;
-                if ((string)j["type"] != "event_msg") continue;
+                var recType = (string)j["type"];
+                if (recType == "response_item")
+                {
+                    var p = j["payload"];
+                    var pt = ((string)p?["type"] ?? "").ToLowerInvariant();
+                    if (pt == "function_call_output")
+                    {
+                        sawAnyCallOutput = true;
+                        var cid = (string)p?["call_id"];
+                        if (!string.IsNullOrEmpty(cid)) closedCalls.Add(cid);
+                        continue;
+                    }
+                    if (pt == "function_call" && (string)p?["name"] == "request_user_input")
+                    {
+                        var cid = (string)p?["call_id"];
+                        bool isClosed = !string.IsNullOrEmpty(cid) ? closedCalls.Contains(cid) : sawAnyCallOutput;
+                        if (!isClosed) return AgentState.Waiting;
+                    }
+                    continue;
+                }
+                if (recType != "event_msg") continue;
                 var t = ((string)j["payload"]?["type"] ?? "").ToLowerInvariant();
-                if (t == "task_complete" || t == "turn_complete" || t == "turn_aborted") return AgentState.Free;
+                if (t == "task_complete" || t == "turn_complete") return AgentState.Free;
+                if (t == "turn_aborted")
+                {
+                    var reason = ((string)j["payload"]?["reason"] ?? "").ToLowerInvariant();
+                    return reason == "interrupted" ? AgentState.Free : AgentState.Error;
+                }
                 if (t == "task_started" || t == "turn_started") return AgentState.Working;
                 if (t == "error" || t == "turn_failed") return AgentState.Error;
                 if (t.Contains("approval_request") || t.Contains("request_user_input") || t.Contains("elicitation_request")) return AgentState.Waiting;
@@ -411,8 +481,16 @@ public sealed class AntigravityDetector : TrackedDetector
                 var j = Parse(lines[i]); if (j == null) continue;
                 var status = ((string)j["status"] ?? "").ToUpperInvariant();
                 var type = ((string)j["type"] ?? "").ToUpperInvariant();
+                if (status is "CANCELED" or "CANCELLED") return AgentState.Free;
                 if (status.Contains("ERROR") || status.Contains("FAIL") || type.Contains("ERROR")) return AgentState.Error;
                 if (status.Contains("WAIT") || status.Contains("PENDING") || status.Contains("APPROVAL")) return AgentState.Waiting;
+                if (j["tool_calls"] is JsonArray tc)
+                    foreach (var call in tc)
+                    {
+                        if (call is not JsonObject obj) continue;
+                        var tn = ((string)obj["name"] ?? "").ToLowerInvariant();
+                        if (tn is "ask_question" or "request_user_input" or "ask_user") return AgentState.Waiting;
+                    }
                 if (status.Contains("RUN") || status.Contains("PROGRESS")) return AgentState.Working;
                 return age < 10 ? AgentState.Working : AgentState.Free;
             }

@@ -43,7 +43,7 @@ public sealed class SettingsForm : Form
         var pvBar = BuildPreviewToolbar();
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
-        tabs.TabPages.Add(BuildGeneral()); tabs.TabPages.Add(BuildLayout()); tabs.TabPages.Add(BuildFonts());
+        tabs.TabPages.Add(BuildGeneral()); tabs.TabPages.Add(BuildLayout()); tabs.TabPages.Add(BuildFonts()); tabs.TabPages.Add(BuildSounds());
 
         var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 44, Padding = new Padding(8) };
         var apply = new Button { Text = L("应用", "Apply"), Width = 90 }; apply.Click += (_, _) => { _app.ApplyConfig(_c); _dirty = true; _preview.Invalidate(); };
@@ -284,5 +284,69 @@ public sealed class SettingsForm : Form
         Hex("US", _c.CountryColors.GetValueOrDefault("US", "#3B82F6"), v => _c.CountryColors["US"] = v);
         Hex("CN", _c.CountryColors.GetValueOrDefault("CN", "#EF4444"), v => _c.CountryColors["CN"] = v);
         p.Controls.Add(t); return p;
+    }
+
+    TabPage BuildSounds()
+    {
+        SoundPlayer.EnsureDefaultsExtracted();
+        var p = Page(L("声音通知", "Sounds")); var t = Table();
+        t.Controls.Add(new Label());
+        t.Controls.Add(Chk(L("一键静音（不播放任何通知音频）", "Mute all notification sounds"), _c.SoundMuted, v => _c.SoundMuted = v));
+
+        void SoundRow(string label, string defFile, Func<string> get, Action<string> set)
+        {
+            var fp = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2) };
+            var tb = new TextBox
+            {
+                Width = 340,
+                Text = get(),
+                PlaceholderText = L("默认: ", "Default: ") + defFile,
+                Margin = new Padding(3, 4, 6, 3)
+            };
+            tb.TextChanged += (_, _) => set(tb.Text.Trim());
+
+            var btnBrowse = new Button { Text = L("浏览...", "Browse..."), AutoSize = true };
+            btnBrowse.Click += (_, _) =>
+            {
+                using var dlg = new OpenFileDialog
+                {
+                    Filter = L("音频文件 (*.mp3;*.wav;*.wma)|*.mp3;*.wav;*.wma|所有文件 (*.*)|*.*", "Audio files (*.mp3;*.wav;*.wma)|*.mp3;*.wav;*.wma|All files (*.*)|*.*"),
+                    CheckFileExists = true
+                };
+                var cur = SoundPlayer.ResolvePath(tb.Text, defFile);
+                if (File.Exists(cur))
+                {
+                    dlg.InitialDirectory = Path.GetDirectoryName(cur);
+                    dlg.FileName = Path.GetFileName(cur);
+                }
+                if (dlg.ShowDialog(this) == DialogResult.OK) tb.Text = dlg.FileName;
+            };
+
+            var btnTest = new Button { Text = L("▶ 播放", "▶ Play"), AutoSize = true };
+            btnTest.Click += (_, _) => SoundPlayer.PlayFile(SoundPlayer.ResolvePath(tb.Text, defFile));
+
+            var btnReset = new Button { Text = L("恢复默认", "Reset"), AutoSize = true };
+            btnReset.Click += (_, _) => tb.Text = "";
+
+            fp.Controls.AddRange(new Control[] { tb, btnBrowse, btnTest, btnReset });
+            t.Controls.Add(Lbl(label));
+            t.Controls.Add(fp);
+        }
+
+        SoundRow(L("完成 (Working → Free)", "Done (Working → Free)"), SoundPlayer.DefaultDoneFile, () => _c.SoundDone, v => _c.SoundDone = v);
+        SoundRow(L("等待 (→ Waiting)", "Stop (→ Waiting)"), SoundPlayer.DefaultStopFile, () => _c.SoundStop, v => _c.SoundStop = v);
+        SoundRow(L("异常 (→ Error)", "Error (→ Error)"), SoundPlayer.DefaultErrorFile, () => _c.SoundError, v => _c.SoundError = v);
+
+        t.Controls.Add(new Label());
+        t.Controls.Add(new Label
+        {
+            Text = L("提示：Agent CLI 刚启动时不会播放音频；仅在已有会话发生状态切换时触发。留空表示使用内置默认音频。", "Note: No audio plays when an Agent CLI first starts; only state transitions on tracked sessions trigger sounds. Leave blank for default."),
+            AutoSize = true,
+            MaximumSize = new Size(560, 0),
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 10, 3, 3)
+        });
+        p.Controls.Add(t);
+        return p;
     }
 }

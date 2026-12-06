@@ -24,6 +24,7 @@ public static class ExtraHooks
 
     public static void EnsureInstalled(string exe, string stateDir)
     {
+        InstallGrok(exe);
         InstallKimi(exe);
         InstallCopilot(exe);
         InstallPiObserver(ResolveHomeDir("PI_CODING_AGENT_DIR", ".pi", "agent"), "pi", "agent_settled", stateDir);
@@ -32,10 +33,53 @@ public static class ExtraHooks
 
     public static void Uninstall()
     {
+        UninstallGrok();
         UninstallKimi();
         UninstallCopilot();
         UninstallPiObserver(ResolveHomeDir("PI_CODING_AGENT_DIR", ".pi", "agent"));
         UninstallPiObserver(Path.Combine(Home, ".omp", "agent"));
+    }
+
+    // ---- Grok (~/.grok/hooks/agent-cli-hud.json) ----
+    static void InstallGrok(string exe)
+    {
+        try
+        {
+            var dir = ResolveHomeDir("GROK_HOME", ".grok");
+            if (!Directory.Exists(dir)) return;
+            var hooksDir = Path.Combine(dir, "hooks");
+            Directory.CreateDirectory(hooksDir);
+            var path = Path.Combine(hooksDir, "agent-cli-hud.json");
+            JsonArray Entry(string state) => new(new JsonObject
+            {
+                ["hooks"] = new JsonArray(new JsonObject { ["type"] = "command", ["command"] = $"\"{exe}\" --hook grok {state}", ["timeout"] = 5 })
+            });
+            var obj = new JsonObject
+            {
+                ["hooks"] = new JsonObject
+                {
+                    ["UserPromptSubmit"] = Entry("working"),
+                    ["Stop"] = Entry("free"),
+                    ["StopFailure"] = Entry("error"),
+                    ["Notification"] = Entry("waiting"),
+                    ["PermissionDenied"] = Entry("waiting")
+                }
+            };
+            var json = obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            if (File.Exists(path) && TrackedDetector.ReadTextShared(path) == json) return;
+            AtomicWrite(path, json);
+        }
+        catch { }
+    }
+
+    static void UninstallGrok()
+    {
+        try
+        {
+            var path = Path.Combine(ResolveHomeDir("GROK_HOME", ".grok"), "hooks", "agent-cli-hud.json");
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
     }
 
     // ---- Kimi Code (~/.kimi-code/config.toml) ----
@@ -52,6 +96,8 @@ public static class ExtraHooks
             var text = File.Exists(cfg) ? TrackedDetector.ReadTextShared(cfg) : "";
             var block = $"{KimiStart}\n" +
                         $"[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = '\"{exe}\" --hook kimi working'\ntimeout = 5\n\n" +
+                        $"[[hooks]]\nevent = \"Notification\"\ncommand = '\"{exe}\" --hook kimi waiting'\ntimeout = 5\n\n" +
+                        $"[[hooks]]\nevent = \"PermissionRequest\"\ncommand = '\"{exe}\" --hook kimi waiting'\ntimeout = 5\n\n" +
                         $"[[hooks]]\nevent = \"Stop\"\ncommand = '\"{exe}\" --hook kimi free'\ntimeout = 5\n" +
                         $"{KimiEnd}\n";
             var updated = ReplaceMarkedBlock(text, KimiStart, KimiEnd, block);
@@ -92,7 +138,8 @@ public static class ExtraHooks
                 {
                     ["userPromptSubmitted"] = new JsonArray(new JsonObject { ["type"] = "command", ["bash"] = $"\"{exe}\" --hook copilot working", ["timeoutSec"] = 5 }),
                     ["agentStop"] = new JsonArray(new JsonObject { ["type"] = "command", ["bash"] = $"\"{exe}\" --hook copilot free", ["timeoutSec"] = 5 }),
-                    ["permissionRequest"] = new JsonArray(new JsonObject { ["type"] = "command", ["bash"] = $"\"{exe}\" --hook copilot waiting", ["timeoutSec"] = 5 })
+                    ["permissionRequest"] = new JsonArray(new JsonObject { ["type"] = "command", ["bash"] = $"\"{exe}\" --hook copilot waiting", ["timeoutSec"] = 5 }),
+                    ["errorOccurred"] = new JsonArray(new JsonObject { ["type"] = "command", ["bash"] = $"\"{exe}\" --hook copilot error", ["timeoutSec"] = 5 })
                 }
             };
             var json = obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
@@ -133,9 +180,11 @@ const ENDS = ""{endEvent}"";
 export default function (pi: any) {{
   let lastStopReason: string | undefined;
   let lastState = """";
+  let turnInFlight = false;
 
   function writeState(ctx: any, state: string) {{
     try {{
+      if (ctx?.agentKind === ""sub"") return;
       const sid = ctx?.sessionManager?.getSessionId?.();
       if (!sid) return;
       const safe = String(sid).replace(/[^A-Za-z0-9_.-]/g, ""_"");
@@ -153,20 +202,43 @@ export default function (pi: any) {{
     }} catch {{}}
   }}
 
+  const WAITING_TOOLS = new Set([""ask"", ""ask_user"", ""ask_question"", ""question"", ""request_user_input"", ""confirm""]);
   pi.on(""session_start"", (_e: any, ctx: any) => writeState(ctx, ""free""));
-  pi.on(""agent_start"", (_e: any, ctx: any) => {{ lastStopReason = undefined; writeState(ctx, ""working""); }});
-  pi.on(""tool_execution_start"", (_e: any, ctx: any) => {{ if (lastState !== ""working"") writeState(ctx, ""working""); }});
+  pi.on(""agent_start"", (_e: any, ctx: any) => {{ turnInFlight = true; lastStopReason = undefined; writeState(ctx, ""working""); }});
+  pi.on(""tool_execution_start"", (e: any, ctx: any) => {{
+    turnInFlight = true;
+    const tn = String(e?.toolName ?? e?.tool ?? """").toLowerCase();
+    if (WAITING_TOOLS.has(tn)) writeState(ctx, ""waiting"");
+    else if (lastState !== ""working"") writeState(ctx, ""working"");
+  }});
+  pi.on(""tool_execution_end"", (_e: any, ctx: any) => {{
+    if (lastState === ""waiting"") writeState(ctx, ""working"");
+  }});
   pi.on(""message_end"", (e: any, _ctx: any) => {{
     if (e?.message?.role === ""assistant"") lastStopReason = e.message.stopReason;
   }});
   pi.on(""agent_end"", (e: any, ctx: any) => {{
-    if (ENDS === ""agent_end"" && !e?.willContinue)
-      writeState(ctx, lastStopReason === ""error"" || lastStopReason === ""aborted"" ? ""error"" : ""free"");
+    if (!e?.willContinue) {{
+      turnInFlight = false;
+      if (ENDS === ""agent_end"")
+        writeState(ctx, lastStopReason === ""error"" || lastStopReason === ""aborted"" ? ""error"" : ""free"");
+    }}
   }});
   pi.on(""agent_settled"", (_e: any, ctx: any) => {{
+    turnInFlight = false;
     writeState(ctx, lastStopReason === ""error"" || lastStopReason === ""aborted"" ? ""error"" : ""free"");
   }});
-  pi.on(""session_shutdown"", (_e: any, ctx: any) => writeState(ctx, ""ended""));
+  if (SOURCE === ""pi"") {{
+    pi.on(""ui_prompt_start"", (_e: any, ctx: any) => {{ if (turnInFlight) writeState(ctx, ""waiting""); }});
+    pi.on(""ui_prompt_end"", (_e: any, ctx: any) => {{ if (turnInFlight) writeState(ctx, ""working""); }});
+  }}
+  if (SOURCE === ""omp"") {{
+    pi.on(""tool_approval_requested"", (_e: any, ctx: any) => writeState(ctx, ""waiting""));
+    pi.on(""tool_approval_resolved"", (_e: any, ctx: any) => writeState(ctx, ""working""));
+    pi.on(""plan_review_requested"", (_e: any, ctx: any) => writeState(ctx, ""waiting""));
+    pi.on(""plan_review_resolved"", (_e: any, ctx: any) => writeState(ctx, ""working""));
+  }}
+  pi.on(""session_shutdown"", (_e: any, ctx: any) => {{ turnInFlight = false; writeState(ctx, ""ended""); }});
 }}
 ";
             if (File.Exists(path) && TrackedDetector.ReadTextShared(path) == script) return;

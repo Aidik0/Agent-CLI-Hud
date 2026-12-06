@@ -13,16 +13,20 @@ public sealed class TrayApp : ApplicationContext
     readonly NotifyIcon _tray = new();
     readonly ToolStripMenuItem _miToggle = new(), _miRefresh = new(), _miSettings = new(), _miExit = new();
     readonly Dictionary<IntPtr, (HudWindow w, Renderer r, int ver, int minute, int h, int maxW, int cfgRev)> _huds = new();
-    readonly System.Windows.Forms.Timer _frame = new(), _scan = new(), _poll = new();
+    readonly System.Windows.Forms.Timer _frame = new(), _scan = new(), _poll = new(), _statPoll = new();
     readonly System.Threading.Timer _debounce;        // thread-pool debounce for watcher events (no UI-thread dependency)
     readonly List<FileSystemWatcher> _watchers = new();
     readonly DateTime _t0 = DateTime.UtcNow;
+    readonly bool _demo;
+    readonly Dictionary<string, AgentState> _lastStates = new(StringComparer.Ordinal);
     IntPtr _iconHandle;
-    int _cfgRev; int _busy; SettingsForm _settings;
+    int _cfgRev; int _busy; volatile bool _disposed; SettingsForm _settings;
 
     public TrayApp(bool demo)
     {
+        _demo = demo;
         _cfg = Config.Load();
+        SoundPlayer.EnsureDefaultsExtracted();
         _debounce = new System.Threading.Timer(_ => { _ = LiveDetect(); }, null, Timeout.Infinite, Timeout.Infinite);
         Loc.Lang = _cfg.Lang;
         if (demo) _detectors.Add(new DemoDetector()); else { _detectors.AddRange(Detectors.CreateAll()); Task.Run(AgentHooks.EnsureInstalled); }
@@ -44,7 +48,13 @@ public sealed class TrayApp : ApplicationContext
         _frame.Interval = 33; _frame.Tick += (_, _) => Tick(); _frame.Start();
         _scan.Interval = 2000; _scan.Tick += (_, _) => ScanTaskbars(); _scan.Start();
         _poll.Interval = _cfg.RefreshSeconds * 1000; _poll.Tick += async (_, _) => await RefreshAll(); _poll.Start();
-        if (!demo) StartWatchers();
+        if (!demo)
+        {
+            StartWatchers();
+            _statPoll.Interval = 3000;
+            _statPoll.Tick += (_, _) => _ = LiveDetect();
+            _statPoll.Start();
+        }
         ScanTaskbars();
         _ = RefreshAll();
         SystemEvents.DisplaySettingsChanged += (_, _) => ScanTaskbars();
@@ -54,15 +64,15 @@ public sealed class TrayApp : ApplicationContext
     async Task RefreshAll()
     {
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
+        var ipTask = IpService.FetchAsync();
         try
         {
-            var ipTask = IpService.FetchAsync();
             var list = await Task.Run(() => { var l = new List<Session>(); foreach (var d in _detectors) { try { d.Poll(l); } catch { } } return l; });
-            _model.SetSessions(list);
-            var ip = await ipTask;
-            if (ip.Ok) _model.SetIp(ip);   // keep last good value on failure
+            UpdateSessions(list);
         }
         finally { Interlocked.Exchange(ref _busy, 0); }
+        var ip = await ipTask;
+        if (ip.Ok) _model.SetIp(ip);   // keep last good value on failure
     }
 
     void StartWatchers()
@@ -90,7 +100,11 @@ public sealed class TrayApp : ApplicationContext
         {
             if (!Directory.Exists(dir)) return;
             var w = new FileSystemWatcher(dir, filter) { IncludeSubdirectories = subdirs, NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime };
-            void OnEvt(object s, FileSystemEventArgs e) => _debounce.Change(100, Timeout.Infinite);
+            void OnEvt(object s, FileSystemEventArgs e)
+            {
+                if (_disposed) return;
+                try { _debounce.Change(100, Timeout.Infinite); } catch (ObjectDisposedException) { }
+            }
             w.Changed += OnEvt; w.Created += OnEvt; w.Deleted += OnEvt; w.Renamed += (s, e) => OnEvt(s, e);
             w.EnableRaisingEvents = true;
             _watchers.Add(w);
@@ -102,10 +116,28 @@ public sealed class TrayApp : ApplicationContext
     async Task LiveDetect()
     {
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-        try { _model.SetSessions(await Task.Run(CollectSessions)); }
+        try { UpdateSessions(await Task.Run(CollectSessions)); }
         finally { Interlocked.Exchange(ref _busy, 0); }
     }
     List<Session> CollectSessions() { var l = new List<Session>(); foreach (var d in _detectors) { try { d.Poll(l); } catch { } } return l; }
+
+    void UpdateSessions(List<Session> list)
+    {
+        lock (_lastStates)
+        {
+            var next = new Dictionary<string, AgentState>(StringComparer.Ordinal);
+            foreach (var s in list)
+            {
+                var key = s.Agent + ":" + s.Id;
+                next[key] = s.State;
+                if (!_demo && _lastStates.TryGetValue(key, out var prev))
+                    SoundPlayer.PlayForTransition(_cfg, prev, s.State);
+            }
+            _lastStates.Clear();
+            foreach (var kv in next) _lastStates[kv.Key] = kv.Value;
+        }
+        _model.SetSessions(list);
+    }
 
     void ToggleHidden()
     {
@@ -217,10 +249,15 @@ public sealed class TrayApp : ApplicationContext
     {
         if (d)
         {
+            _disposed = true;
+            foreach (var w in _watchers) w.Dispose();
+            _debounce.Dispose();
+            _frame.Dispose();
+            _scan.Dispose();
+            _poll.Dispose();
+            _statPoll.Dispose();
             _tray.Dispose();
             if (_iconHandle != IntPtr.Zero) { Native.DestroyIcon(_iconHandle); _iconHandle = IntPtr.Zero; }
-            _debounce.Dispose();
-            foreach (var w in _watchers) w.Dispose();
             foreach (var h in _huds.Values) { h.w.Dispose(); h.r.Dispose(); }
         }
         base.Dispose(d);

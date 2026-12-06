@@ -1,4 +1,4 @@
-![PreviewDemo](PreviewDemo.webp)
+![PreviewDemo](docs/PreviewDemo.webp)
 
 # Agent-CLI-Hud
 
@@ -39,7 +39,11 @@
 ## 功能特性
 
 - **零屏幕空间占用**：点击穿透、置底于透明任务栏下方，不遮挡任何工作窗口，支持多显示器、全屏自动隐藏与资源管理器重启恢复。
-- **实时状态推送 + 定时兜底**：通过内置 `--hook` / observer 与 `FileSystemWatcher` 毫秒级响应状态变化，配合日志文件变化缓存跳过无效重读，并按自定义间隔（默认 30 秒）全量刷新 IP 与进程存活状态。
+- **实时状态推送 + 轻量兜底**：通过内置 `--hook` / 扩展观察器、`FileSystemWatcher` 毫秒级响应状态变化，配合 3 秒轻量文件属性（`mtime/length`）轮询与 PID 启动时间校验，实时捕获 8 大 Agent CLI 的工作、等待批准/选择与异常报错状态，并按自定义间隔（默认 30 秒）全量刷新 IP 与进程存活状态。
+- **状态声音提示**：
+  - 仅在已追踪会话发生状态转换时播报通知音频（`Working → Free` 播放完成提示、`→ Waiting` 播放等待提示、`→ Error` 播放异常提示）；HUD 刚启动或 Agent CLI 刚启动时保持静默，不播放音频。
+  - 默认内置 `notification_done.mp3`、`notification_stop.mp3`、`notification_error.mp3`（首次运行自动释放到 `%APPDATA%\Agent-CLI-Hud\sounds\`），通过 Windows Media Foundation 原生播放。
+  - 支持在**设置 → 声音通知**中分别自定义 3 种状态的音频文件（`.mp3` / `.wav` / `.wma`）、点击 **▶ 播放** 试听、恢复默认或开启**一键静音**。
 - **四种状态动效**：
   - `Free`：绿色光晕扩散圆形
   - `Working`：8 点彩虹顺时针慢转 + 呼吸脉动
@@ -68,20 +72,25 @@
 
 ## CLI Hooks Notice / 关于 CLI Hooks
 
-首次运行（非 `--demo` 模式）时，Agent-CLI-Hud 会自动将自身的 `--hook` 回调写入以下配置文件，并在同目录生成 `.agent-cli-hud.bak` 备份：
+首次运行（非 `--demo` 模式）时，Agent-CLI-Hud 会自动为本机已安装的 CLI 写入实时状态 Hook 或观察器插件（修改现有配置前会在同目录生成 `.agent-cli-hud.bak` 备份）：
 
-- `~/.claude/settings.json`
-- `~/.codex/hooks.json`
+- **Claude Code**：`~/.claude/settings.json`（含 `Elicitation` / `PermissionRequest` / `Notification` / `StopFailure` 等）
+- **Codex CLI**：`~/.codex/hooks.json`
+- **Grok CLI**：`~/.grok/hooks/agent-cli-hud.json`
+- **Kimi Code**：`~/.kimi-code/config.toml`
+- **GitHub Copilot CLI**：`~/.copilot/hooks/agent-cli-hud.json`
+- **Pi / Oh My Pi**：`~/.pi/agent/extensions/agent-cli-hud.ts`、`~/.omp/agent/extensions/agent-cli-hud.ts`
 
-所有回调均通过 `Agent-CLI-Hud.exe --hook <agent> <state>` 原生执行，不依赖外部 PowerShell 脚本。如需移除，可在**设置 → 常规 → CLI Hooks** 中点击 **移除 CLI Hooks**。
+所有 Hook 回调均通过 `Agent-CLI-Hud.exe --hook <agent> <state>` 原生执行，不依赖外部 PowerShell 脚本。如需移除，可在**设置 → 常规 → CLI Hooks** 中点击 **移除 CLI Hooks** 一键清理。
 
 ---
 
-## Custom Icons & Config / 自定义图标与配置
+## Custom Icons, Sounds & Config / 自定义图标、音频与配置
 
 - 配置文件路径：`%APPDATA%\Agent-CLI-Hud\config.json`
 - 运行时状态目录：`%APPDATA%\Agent-CLI-Hud\state\`
-- 如需覆盖内置 Agent 图标，可将 128×128 PNG 放入 `%APPDATA%\Agent-CLI-Hud\icons\`（`claude.png`、`chatgpt.png`、`antigravity.png`）。
+- 默认通知音频目录：`%APPDATA%\Agent-CLI-Hud\sounds\`（首次启动自动释放 `notification_done.mp3`、`notification_stop.mp3`、`notification_error.mp3`，也可在设置中指向任意音频路径）
+- 如需覆盖内置 Agent 图标，可将 128×128 PNG 放入 `%APPDATA%\Agent-CLI-Hud\icons\`（`claude.png`、`chatgpt.png`、`antigravity.png` 等）。
 
 ## License
 
