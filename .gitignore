@@ -1,0 +1,41 @@
+# Build & publish artifacts
+bin/
+obj/
+src/bin/
+src/obj/
+dist/
+publish/
+artifacts/
+TestResults/
+
+# NuGet packages & lock files
+*.nupkg
+*.snupkg
+project.lock.json
+project.fragment.lock.json
+
+# IDE & editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Logs, backups & temp files
+*.log
+*.bak
+*.tmp
+*.swp
+*~
+
+# OS generated files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local agent/research scratch
+.orch/
+.claude/
+.gemini/
