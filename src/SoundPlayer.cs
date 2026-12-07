@@ -1,32 +1,24 @@
-using System.Collections.Concurrent;
 using System.Reflection;
-using System.Runtime.InteropServices;
 
 namespace AgentCliHud;
 
-/// <summary>Extracts default embedded MP3s to %APPDATA%\Agent-CLI-Hud\sounds and plays notification audio via Media Foundation (mfplay.dll).</summary>
+/// <summary>Extracts default embedded MP3s to %APPDATA%\Agent-CLI-Hud\sounds and plays notification audio via WMPlayer.OCX on an STA message-loop thread.</summary>
 public static class SoundPlayer
 {
     public const string DefaultDoneFile = "notification_done.mp3";
     public const string DefaultStopFile = "notification_stop.mp3";
     public const string DefaultErrorFile = "notification_error.mp3";
 
-    [DllImport("mfplay.dll", CharSet = CharSet.Unicode)]
-    static extern int MFPCreateMediaPlayer(
-        string pwszURL,
-        [MarshalAs(UnmanagedType.Bool)] bool fStartPlayback,
-        uint creationOptions,
-        IntPtr pCallback,
-        IntPtr hWnd,
-        out IntPtr ppMediaPlayer);
-
     static readonly string SoundsDir = Path.Combine(Config.Dir, "sounds");
-    static readonly BlockingCollection<string> Queue = new();
+    static readonly ManualResetEventSlim Ready = new(false);
+    static Control _host;
+    static object _wmp;
+    static Type _wmpType;
     static int _initialized;
 
     static SoundPlayer()
     {
-        var t = new Thread(PlayLoop) { IsBackground = true, Name = "SoundPlayer" };
+        var t = new Thread(StaLoop) { IsBackground = true, Name = "SoundPlayer" };
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
     }
@@ -78,26 +70,41 @@ public static class SoundPlayer
         if (string.IsNullOrWhiteSpace(path)) return;
         EnsureDefaultsExtracted();
         if (!File.Exists(path)) return;
-        Queue.Add(path);
+        Ready.Wait(1000);
+        var host = _host;
+        if (host == null || host.IsDisposed) return;
+        try { host.BeginInvoke(() => PlayOnSta(path)); } catch { }
     }
 
-    static void PlayLoop()
+    static void StaLoop()
     {
-        IntPtr activePlayer = IntPtr.Zero;
-        foreach (var path in Queue.GetConsumingEnumerable())
+        try
         {
-            try
+            _host = new Control();
+            _ = _host.Handle;
+            _wmpType = Type.GetTypeFromProgID("WMPlayer.OCX");
+            if (_wmpType != null)
             {
-                if (activePlayer != IntPtr.Zero)
-                {
-                    Marshal.Release(activePlayer);
-                    activePlayer = IntPtr.Zero;
-                }
-                if (MFPCreateMediaPlayer(path, true, 0, IntPtr.Zero, IntPtr.Zero, out var nextPlayer) == 0)
-                    activePlayer = nextPlayer;
+                _wmp = Activator.CreateInstance(_wmpType);
+                var settings = _wmpType.InvokeMember("settings", BindingFlags.GetProperty, null, _wmp, null);
+                settings?.GetType().InvokeMember("volume", BindingFlags.SetProperty, null, settings, new object[] { 100 });
             }
-            catch { }
         }
-        if (activePlayer != IntPtr.Zero) Marshal.Release(activePlayer);
+        catch { }
+        finally { Ready.Set(); }
+        Application.Run();
+    }
+
+    static void PlayOnSta(string path)
+    {
+        try
+        {
+            if (_wmp == null || _wmpType == null) return;
+            var controls = _wmpType.InvokeMember("controls", BindingFlags.GetProperty, null, _wmp, null);
+            controls?.GetType().InvokeMember("stop", BindingFlags.InvokeMethod, null, controls, null);
+            _wmpType.InvokeMember("URL", BindingFlags.SetProperty, null, _wmp, new object[] { path });
+            controls?.GetType().InvokeMember("play", BindingFlags.InvokeMethod, null, controls, null);
+        }
+        catch { }
     }
 }

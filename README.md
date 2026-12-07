@@ -41,7 +41,7 @@
 - **零屏幕空间占用**：点击穿透、置底于透明任务栏下方，不遮挡任何工作窗口，支持多显示器、全屏自动隐藏与资源管理器重启恢复。
 - **实时状态推送 + 轻量兜底**：通过内置 `--hook` / 扩展观察器、`FileSystemWatcher` 毫秒级响应状态变化，配合 3 秒轻量文件属性（`mtime/length`）轮询与 PID 启动时间校验，实时捕获 8 大 Agent CLI 的工作、等待批准/选择与异常报错状态，并按自定义间隔（默认 30 秒）全量刷新 IP 与进程存活状态。
 - **状态声音提示**：
-  - 仅在已追踪会话发生状态转换时播报通知音频（`Working → Free` 播放完成提示、`→ Waiting` 播放等待提示、`→ Error` 播放异常提示）；HUD 刚启动或 Agent CLI 刚启动时保持静默，不播放音频。
+  - 仅在已追踪会话发生状态转换时播报通知音频（`Working → Free` 经 1.5 秒防抖确认后播放完成提示、`→ Waiting` 立即播放等待提示、`→ Error` 立即播放异常提示）；HUD 刚启动或 Agent CLI 刚启动时保持静默，不播放音频。
   - 默认内置 `notification_done.mp3`、`notification_stop.mp3`、`notification_error.mp3`（首次运行自动释放到 `%APPDATA%\Agent-CLI-Hud\sounds\`），通过 Windows Media Foundation 原生播放。
   - 支持在**设置 → 声音通知**中分别自定义 3 种状态的音频文件（`.mp3` / `.wav` / `.wma`）、点击 **▶ 播放** 试听、恢复默认或开启**一键静音**。
 - **四种状态动效**：
@@ -76,6 +76,7 @@
 
 - **Claude Code**：`~/.claude/settings.json`（含 `Elicitation` / `PermissionRequest` / `Notification` / `StopFailure` 等）
 - **Codex CLI**：`~/.codex/hooks.json`
+- **Antigravity CLI**：`~/.gemini/config/hooks.json`（以独立 `"agent-cli-hud"` 分组写入 `PreInvocation` / `PostInvocation` / `PreToolUse` / `PostToolUse` / `Stop`，不覆盖原有配置）
 - **Grok CLI**：`~/.grok/hooks/agent-cli-hud.json`
 - **Kimi Code**：`~/.kimi-code/config.toml`
 - **GitHub Copilot CLI**：`~/.copilot/hooks/agent-cli-hud.json`

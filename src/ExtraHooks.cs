@@ -24,6 +24,7 @@ public static class ExtraHooks
 
     public static void EnsureInstalled(string exe, string stateDir)
     {
+        InstallAntigravity(exe);
         InstallGrok(exe);
         InstallKimi(exe);
         InstallCopilot(exe);
@@ -33,11 +34,59 @@ public static class ExtraHooks
 
     public static void Uninstall()
     {
+        UninstallAntigravity();
         UninstallGrok();
         UninstallKimi();
         UninstallCopilot();
         UninstallPiObserver(ResolveHomeDir("PI_CODING_AGENT_DIR", ".pi", "agent"));
         UninstallPiObserver(Path.Combine(Home, ".omp", "agent"));
+    }
+
+    // ---- Antigravity (~/.gemini/config/hooks.json) ----
+    const string AgyBundle = "agent-cli-hud";
+
+    static void InstallAntigravity(string exe)
+    {
+        try
+        {
+            var geminiDir = ResolveHomeDir("GEMINI_CLI_HOME", ".gemini");
+            var cfgDir = Path.Combine(geminiDir, "config");
+            if (!Directory.Exists(cfgDir) && !Directory.Exists(Path.Combine(geminiDir, "antigravity-cli"))) return;
+            Directory.CreateDirectory(cfgDir);
+            var path = Path.Combine(cfgDir, "hooks.json");
+            JsonNode root = File.Exists(path) ? JsonNode.Parse(TrackedDetector.ReadTextShared(path)) : new JsonObject();
+            if (root is not JsonObject obj) obj = new JsonObject();
+
+            JsonObject Cmd(string state) => new() { ["type"] = "command", ["command"] = $"\"{exe}\" --hook antigravity {state}", ["timeout"] = 5 };
+            JsonArray Matched(string state) => new(new JsonObject { ["matcher"] = "*", ["hooks"] = new JsonArray(Cmd(state)) });
+            var bundle = new JsonObject
+            {
+                ["PreInvocation"] = new JsonArray(Cmd("working")),
+                ["PostInvocation"] = new JsonArray(Cmd("working")),
+                ["Stop"] = new JsonArray(Cmd("stop")),
+                ["PreToolUse"] = Matched("pretool"),
+                ["PostToolUse"] = Matched("working")
+            };
+            var nextJson = bundle.ToJsonString();
+            if (obj[AgyBundle]?.ToJsonString() == nextJson) return;
+            obj[AgyBundle] = bundle;
+            BackupOnce(path);
+            AtomicWrite(path, obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    static void UninstallAntigravity()
+    {
+        try
+        {
+            var path = Path.Combine(ResolveHomeDir("GEMINI_CLI_HOME", ".gemini"), "config", "hooks.json");
+            if (!File.Exists(path)) return;
+            if (JsonNode.Parse(TrackedDetector.ReadTextShared(path)) is not JsonObject obj || !obj.ContainsKey(AgyBundle)) return;
+            obj.Remove(AgyBundle);
+            AtomicWrite(path, obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
     }
 
     // ---- Grok (~/.grok/hooks/agent-cli-hud.json) ----
@@ -96,9 +145,12 @@ public static class ExtraHooks
             var text = File.Exists(cfg) ? TrackedDetector.ReadTextShared(cfg) : "";
             var block = $"{KimiStart}\n" +
                         $"[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = '\"{exe}\" --hook kimi working'\ntimeout = 5\n\n" +
+                        $"[[hooks]]\nevent = \"PreToolUse\"\ncommand = '\"{exe}\" --hook kimi working'\ntimeout = 5\n\n" +
                         $"[[hooks]]\nevent = \"Notification\"\ncommand = '\"{exe}\" --hook kimi waiting'\ntimeout = 5\n\n" +
                         $"[[hooks]]\nevent = \"PermissionRequest\"\ncommand = '\"{exe}\" --hook kimi waiting'\ntimeout = 5\n\n" +
-                        $"[[hooks]]\nevent = \"Stop\"\ncommand = '\"{exe}\" --hook kimi free'\ntimeout = 5\n" +
+                        $"[[hooks]]\nevent = \"Stop\"\ncommand = '\"{exe}\" --hook kimi free'\ntimeout = 5\n\n" +
+                        $"[[hooks]]\nevent = \"StopFailure\"\ncommand = '\"{exe}\" --hook kimi error'\ntimeout = 5\n\n" +
+                        $"[[hooks]]\nevent = \"Interrupt\"\ncommand = '\"{exe}\" --hook kimi free'\ntimeout = 5\n" +
                         $"{KimiEnd}\n";
             var updated = ReplaceMarkedBlock(text, KimiStart, KimiEnd, block);
             if (updated == text) return;

@@ -19,6 +19,7 @@ public sealed class TrayApp : ApplicationContext
     readonly DateTime _t0 = DateTime.UtcNow;
     readonly bool _demo;
     readonly Dictionary<string, AgentState> _lastStates = new(StringComparer.Ordinal);
+    readonly Dictionary<string, System.Threading.Timer> _pendingDone = new(StringComparer.Ordinal);
     IntPtr _iconHandle;
     int _cfgRev; int _busy; volatile bool _disposed; SettingsForm _settings;
 
@@ -130,9 +131,33 @@ public sealed class TrayApp : ApplicationContext
             {
                 var key = s.Agent + ":" + s.Id;
                 next[key] = s.State;
-                if (!_demo && _lastStates.TryGetValue(key, out var prev))
-                    SoundPlayer.PlayForTransition(_cfg, prev, s.State);
+                if (s.State != AgentState.Free && _pendingDone.Remove(key, out var oldT))
+                    oldT.Dispose();
+                if (!_demo && _lastStates.TryGetValue(key, out var prev) && prev != s.State)
+                {
+                    if (prev == AgentState.Working && s.State == AgentState.Free)
+                    {
+                        if (_pendingDone.Remove(key, out var prevT)) prevT.Dispose();
+                        _pendingDone[key] = new System.Threading.Timer(_ =>
+                        {
+                            bool play = false;
+                            lock (_lastStates)
+                            {
+                                if (_pendingDone.Remove(key, out var self)) self.Dispose();
+                                if (!_disposed && _lastStates.TryGetValue(key, out var cur) && cur == AgentState.Free)
+                                    play = true;
+                            }
+                            if (play) SoundPlayer.PlayForTransition(_cfg, AgentState.Working, AgentState.Free);
+                        }, null, 1500, Timeout.Infinite);
+                    }
+                    else if (s.State != AgentState.Free)
+                    {
+                        SoundPlayer.PlayForTransition(_cfg, prev, s.State);
+                    }
+                }
             }
+            foreach (var k in _pendingDone.Keys.ToList())
+                if (!next.ContainsKey(k) && _pendingDone.Remove(k, out var t)) t.Dispose();
             _lastStates.Clear();
             foreach (var kv in next) _lastStates[kv.Key] = kv.Value;
         }
@@ -250,6 +275,7 @@ public sealed class TrayApp : ApplicationContext
         if (d)
         {
             _disposed = true;
+            lock (_lastStates) { foreach (var t in _pendingDone.Values) t.Dispose(); _pendingDone.Clear(); }
             foreach (var w in _watchers) w.Dispose();
             _debounce.Dispose();
             _frame.Dispose();

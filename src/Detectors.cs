@@ -154,7 +154,7 @@ public sealed class ClaudeDetector : TrackedDetector
             {
                 var tst = TranscriptState(tp);
                 if (tst == AgentState.Error && st != AgentState.Error) st = AgentState.Error;
-                else if (tst == AgentState.Waiting && !hasHook) st = AgentState.Waiting;
+                else if (tst == AgentState.Waiting && st == AgentState.Working) st = AgentState.Waiting;
             }
             res.Add(new Session { Agent = "claude", Id = sid, Pid = pid, State = st });
         }
@@ -227,7 +227,9 @@ public static class AgentHooks
             var input = Console.In.ReadToEnd();
             if (string.IsNullOrWhiteSpace(input)) return;
             var h = JsonNode.Parse(input);
-            var sid = (string)h?["session_id"] ?? (string)h?["sessionId"];
+            var origState = state;
+            var sid = (string)h?["session_id"] ?? (string)h?["sessionId"]
+                ?? (string)h?["conversation_id"] ?? (string)h?["conversationId"] ?? (string)h?["cascade_id"];
             if (string.IsNullOrEmpty(sid)) return;
             if (agent == "claude")
             {
@@ -251,8 +253,31 @@ public static class AgentHooks
                 var nt = (string)h["notification_type"] ?? "";
                 if (!WaitingTypes.Contains(nt)) return;
             }
-            if (agent == "copilot" && state == "free" && (string)h?["stopReason"] == "error")
-                state = "error";
+            if (agent == "antigravity")
+            {
+                if (state == "pretool")
+                {
+                    var tn = ((string)h?["tool_name"] ?? (string)h?["toolName"] ?? "").ToLowerInvariant();
+                    state = tn is "ask_permission" or "ask_question" ? "waiting" : "working";
+                }
+                else if (state == "stop")
+                {
+                    var tr = ((string)h?["terminationReason"] ?? "").ToLowerInvariant();
+                    if (tr == "error") state = "error";
+                    else if ((bool?)h?["fullyIdle"] == false) state = "working";
+                    else state = "free";
+                }
+            }
+            if (agent == "copilot")
+            {
+                if (state == "free" && (string)h?["stopReason"] == "error")
+                    state = "error";
+                else if (state == "waiting" && h?["notification_type"] == null && h?["notificationType"] == null)
+                {
+                    var tn = ((string)h?["tool_name"] ?? (string)h?["toolName"] ?? "").ToLowerInvariant();
+                    if (tn != "ask_user") state = "working";
+                }
+            }
             Directory.CreateDirectory(dir);
             var obj = new JsonObject
             {
@@ -265,6 +290,11 @@ public static class AgentHooks
             var tmp = $"{f}.{Environment.ProcessId}.tmp";
             File.WriteAllText(tmp, obj.ToJsonString());
             File.Move(tmp, f, true);
+            if (agent == "antigravity")
+            {
+                if (origState == "stop") Console.WriteLine("{\"decision\":\"\"}");
+                else if (origState != "pretool") Console.WriteLine("{}");
+            }
         }
         catch { }
     }
@@ -457,7 +487,12 @@ public sealed class AntigravityDetector : TrackedDetector
         {
             if (!IsHeld(lk)) continue;     // a running agy holds its presence lock open
             var id = Path.GetFileNameWithoutExtension(lk);
-            res.Add(new Session { Agent = "antigravity", Id = id, State = StateOf(id) });
+            var st = StateOf(id);
+            var tp = Path.Combine(Base, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+            var tMtime = File.Exists(tp) ? File.GetLastWriteTimeUtc(tp) : DateTime.MinValue;
+            if (ReadHookState("antigravity", id, out var hst, out var hts) && tMtime <= hts.AddSeconds(2))
+                st = hst;
+            res.Add(new Session { Agent = "antigravity", Id = id, State = st });
         }
         return res;
     }
@@ -476,25 +511,42 @@ public sealed class AntigravityDetector : TrackedDetector
         {
             double age = (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds;
             var lines = TailLines(fi.FullName, 65536);
+            int completedTools = 0;
             for (int i = lines.Count - 1; i >= 0; i--)
             {
                 var j = Parse(lines[i]); if (j == null) continue;
                 var status = ((string)j["status"] ?? "").ToUpperInvariant();
                 var type = ((string)j["type"] ?? "").ToUpperInvariant();
-                if (status is "CANCELED" or "CANCELLED") return AgentState.Free;
-                if (status.Contains("ERROR") || status.Contains("FAIL") || type.Contains("ERROR")) return AgentState.Error;
-                if (status.Contains("WAIT") || status.Contains("PENDING") || status.Contains("APPROVAL")) return AgentState.Waiting;
-                if (j["tool_calls"] is JsonArray tc)
-                    foreach (var call in tc)
+                if (completedTools == 0)
+                {
+                    if (status is "CANCELED" or "CANCELLED") return AgentState.Free;
+                    if (status.Contains("ERROR") || status.Contains("FAIL") || type.Contains("ERROR")) return AgentState.Error;
+                    if (status.Contains("WAIT") || status.Contains("PENDING") || status.Contains("APPROVAL")) return AgentState.Waiting;
+                    if (status.Contains("RUN") || status.Contains("PROGRESS")) return AgentState.Working;
+                }
+                if (type is "GENERIC" or "TOOL_RESPONSE") { completedTools++; continue; }
+                if (type == "USER_INPUT") return age < 120 ? AgentState.Working : AgentState.Free;
+                if (type == "PLANNER_RESPONSE")
+                {
+                    if (j["tool_calls"] is JsonArray tc && tc.Count > completedTools)
                     {
-                        if (call is not JsonObject obj) continue;
-                        var tn = ((string)obj["name"] ?? "").ToLowerInvariant();
-                        if (tn is "ask_question" or "request_user_input" or "ask_user") return AgentState.Waiting;
+                        bool hasPromptTool = false, hasConfirmTool = false;
+                        foreach (var call in tc)
+                        {
+                            if (call is not JsonObject obj) continue;
+                            var tn = ((string)obj["name"] ?? "").ToLowerInvariant();
+                            if (tn is "ask_question" or "request_user_input" or "ask_user") hasPromptTool = true;
+                            else if (tn is "run_command" or "send_command_input" or "edit_file" or "write_file" or "replace_file_content" or "multi_replace_file_content" or "write_to_file") hasConfirmTool = true;
+                        }
+                        if (hasPromptTool) return AgentState.Waiting;
+                        if (hasConfirmTool && age >= 4) return AgentState.Waiting;
+                        return age < 120 ? AgentState.Working : AgentState.Free;
                     }
-                if (status.Contains("RUN") || status.Contains("PROGRESS")) return AgentState.Working;
+                    return completedTools == 0 ? AgentState.Free : (age < 10 ? AgentState.Working : AgentState.Free);
+                }
                 return age < 10 ? AgentState.Working : AgentState.Free;
             }
             return AgentState.Free;
-        }, (fi, st) => st == AgentState.Working && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds >= 10);
+        }, (fi, st) => st == AgentState.Working && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds >= 4);
     }
 }
